@@ -171,6 +171,34 @@ set_max_connections() { # user max
   chmod 644 "$LIMITS_CONF"
 }
 
+# ---------- user table (shared by list + delete) ----------
+print_user_table() {
+  if [ ! -s "$USER_DB" ]; then
+    info "No users found."
+    return 1
+  fi
+
+  printf "  ${C_GRAY}%-4s %-16s %-12s %-8s %-8s %-10s %s${C_RESET}\n" \
+    "NO" "USER" "EXPIRY" "GB" "MAXCONN" "SESSIONS" "STATUS"
+  thin
+
+  local n=0 u exp gb conn status sess color
+  while IFS=: read -r u exp gb conn; do
+    [ -z "$u" ] && continue
+    n=$((n+1))
+    status="OK";      color="$C_GREEN"
+    if ! id "$u" &>/dev/null; then
+      status="MISSING"; color="$C_RED"
+    elif passwd -S "$u" 2>/dev/null | awk '{print $2}' | grep -q '^L'; then
+      status="LOCKED";  color="$C_YELLOW"
+    fi
+    sess=$(who 2>/dev/null | awk -v u="$u" '$1==u {n++} END {print n+0}')
+    printf "  %-4s %-16s %-12s %-8s %-8s %-10s ${color}%s${C_RESET}\n" \
+      "$n" "$u" "${exp:-N/A}" "${gb:-0}" "${conn:-0}" "$sess" "$status"
+  done < "$USER_DB"
+  return 0
+}
+
 # ---------- header ----------
 show_header() {
   clear 2>/dev/null || true
@@ -220,9 +248,10 @@ create_ssh_user() {
     return
   fi
 
-  read -r -s -p "  $(printf "${C_CYAN}›${C_RESET}") Password: " p; echo
+  # Password is shown while typing (not hidden)
+  read -r -p "  $(printf "${C_CYAN}›${C_RESET}") Password: " p
   [ -z "$p" ] && { err "Password is required."; return; }
-  read -r -s -p "  $(printf "${C_CYAN}›${C_RESET}") Confirm password: " p2; echo
+  read -r -p "  $(printf "${C_CYAN}›${C_RESET}") Confirm password: " p2
   [ "$p" != "$p2" ] && { err "Passwords do not match."; return; }
 
   days=$(read_uint "Expiry days (0 = unlimited)" 30)
@@ -251,6 +280,7 @@ create_ssh_user() {
   ok "SSH account created / updated"
   thin
   printf "  ${C_GRAY}Username${C_RESET}         %s\n" "$u"
+  printf "  ${C_GRAY}Password${C_RESET}         %s\n" "$p"
   printf "  ${C_GRAY}Expiry${C_RESET}           %s\n" "$exp"
   printf "  ${C_GRAY}GB Limit${C_RESET}         %s GB ${C_GRAY}(not enforced)${C_RESET}\n" "$gb"
   printf "  ${C_GRAY}Max connections${C_RESET}  %s\n" "$conn"
@@ -259,6 +289,12 @@ create_ssh_user() {
 delete_ssh_user() {
   local u c
   title "Delete SSH User"
+
+  # Show existing SSH accounts first
+  if ! print_user_table; then
+    return
+  fi
+  echo ""
 
   u=$(read_username "Delete username: ") || return
   if ! id "$u" &>/dev/null; then
@@ -367,31 +403,10 @@ unlock_ssh_user() {
 
 list_users() {
   title "Managed SSH Users"
-  if [ ! -s "$USER_DB" ]; then
-    info "No users found."
-    return
+  if print_user_table; then
+    echo ""
+    info "GB limit is stored only and is not enforced."
   fi
-
-  printf "  ${C_GRAY}%-16s %-12s %-8s %-8s %-10s %s${C_RESET}\n" \
-    "USER" "EXPIRY" "GB" "MAXCONN" "SESSIONS" "STATUS"
-  thin
-
-  local u exp gb conn status sess color
-  while IFS=: read -r u exp gb conn; do
-    [ -z "$u" ] && continue
-    status="OK";      color="$C_GREEN"
-    if ! id "$u" &>/dev/null; then
-      status="MISSING"; color="$C_RED"
-    elif passwd -S "$u" 2>/dev/null | awk '{print $2}' | grep -q '^L'; then
-      status="LOCKED";  color="$C_YELLOW"
-    fi
-    sess=$(who 2>/dev/null | awk -v u="$u" '$1==u {n++} END {print n+0}')
-    printf "  %-16s %-12s %-8s %-8s %-10s ${color}%s${C_RESET}\n" \
-      "$u" "${exp:-N/A}" "${gb:-0}" "${conn:-0}" "$sess" "$status"
-  done < "$USER_DB"
-
-  echo ""
-  info "GB limit is stored only and is not enforced."
 }
 
 # ---------- brand message (SSH login banner) ----------
@@ -584,41 +599,50 @@ install_dns_ns() {
   case "$(uname -m)" in
     x86_64|amd64)  bin_url="https://dnstt.bamsoftware.com/dnstt-server-linux-amd64" ;;
     aarch64|arm64) bin_url="https://dnstt.bamsoftware.com/dnstt-server-linux-arm64" ;;
-    *) err "Unsupported architecture: $(uname -m)"; return ;;
+    *) bin_url="" ;;
   esac
 
-  if ! command -v curl >/dev/null 2>&1; then
-    info "Installing curl..."
-    apt_install curl || { err "Could not install curl."; return; }
-  fi
+  if [ -x "$DNSTT_BIN" ]; then
+    ok "Existing binary found at $DNSTT_BIN, skipping download."
+  else
+    if [ -z "$bin_url" ]; then
+      err "Unsupported architecture: $(uname -m). Place the binary manually at $DNSTT_BIN."
+      return
+    fi
 
-  info "Downloading DNSTT binary..."
-  tmp=$(mktemp)
-  if ! curl -fsSL --retry 2 "$bin_url" -o "$tmp"; then
-    err "Download failed."
-    rm -f "$tmp"
-    return
-  fi
+    if ! command -v curl >/dev/null 2>&1; then
+      info "Installing curl..."
+      apt_install curl || { err "Could not install curl."; return; }
+    fi
 
-  read -r -p "  $(printf "${C_CYAN}›${C_RESET}") Expected SHA256 ${C_GRAY}(Enter to skip)${C_RESET}: " expected
-  if [ -n "$expected" ]; then
-    actual=$(sha256sum "$tmp" | awk '{print $1}')
-    if [ "$actual" != "$expected" ]; then
-      err "SHA256 mismatch (got $actual). Aborting."
+    info "Downloading DNSTT binary..."
+    tmp=$(mktemp)
+    if ! curl -fsSL --retry 2 "$bin_url" -o "$tmp"; then
+      err "Download failed (DNS or network issue). Check menu 9 → 4, or place the binary manually at $DNSTT_BIN."
       rm -f "$tmp"
       return
     fi
-    ok "Checksum verified."
-  else
-    warn "Checksum not verified."
-  fi
 
-  if ! install -m 755 "$tmp" "$DNSTT_BIN"; then
-    err "Could not install binary."
+    read -r -p "  $(printf "${C_CYAN}›${C_RESET}") Expected SHA256 ${C_GRAY}(Enter to skip)${C_RESET}: " expected
+    if [ -n "$expected" ]; then
+      actual=$(sha256sum "$tmp" | awk '{print $1}')
+      if [ "$actual" != "$expected" ]; then
+        err "SHA256 mismatch (got $actual). Aborting."
+        rm -f "$tmp"
+        return
+      fi
+      ok "Checksum verified."
+    else
+      warn "Checksum not verified."
+    fi
+
+    if ! install -m 755 "$tmp" "$DNSTT_BIN"; then
+      err "Could not install binary."
+      rm -f "$tmp"
+      return
+    fi
     rm -f "$tmp"
-    return
   fi
-  rm -f "$tmp"
 
   # Keep existing keys so current clients keep working
   if [ ! -s "$DNSTT_KEY" ] || [ ! -s "$DNSTT_PUB" ]; then
