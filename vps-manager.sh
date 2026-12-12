@@ -12,7 +12,9 @@ DNSTT_SVC="/etc/systemd/system/dnstt.service"
 LIMITS_CONF="/etc/security/limits.d/vps-ssh-limits.conf"
 MSG_FILE="/etc/vps_server_message.txt"
 SSHD_CONF="/etc/ssh/sshd_config"
+SSHD_DROPIN="/etc/ssh/sshd_config.d/00-turbo-tunnel.conf"
 MIN_UID=1000
+DEFAULT_MAX_CONN=2
 BRAND="𝕋𝕦𝕣𝕓𝕠 𝕋𝕦𝕟𝕟𝕖𝕝"
 
 META_EXP=""
@@ -53,7 +55,7 @@ title()  {
 }
 pause()  { echo ""; read -r -p "$(printf "${C_GRAY}Press Enter to continue...${C_RESET}")" _; }
 
-# ---------- brand banner (big block letters, gradient) ----------
+# ---------- brand banner ----------
 brand_banner() {
   echo ""
   printf "${C_CYAN}${C_BOLD}%s${C_RESET}\n" "  ▀█▀  █ █  █▀█  █▀▄  █▀█"
@@ -76,19 +78,33 @@ require_root() {
 }
 
 ensure_files() {
-  mkdir -p "$(dirname "$LIMITS_CONF")"
+  mkdir -p "$(dirname "$LIMITS_CONF")" /etc/ssh/sshd_config.d
   touch "$USER_DB" "$LIMITS_CONF"
   chmod 600 "$USER_DB"
   chmod 644 "$LIMITS_CONF"
 }
 
-# apt install without any interactive prompts
 apt_install() {
   apt-get update -qq >/dev/null 2>&1
   apt-get install -y -qq \
     -o Dpkg::Options::=--force-confdef \
     -o Dpkg::Options::=--force-confold \
     "$@"
+}
+
+# ---------- firewall helpers ----------
+ufw_active() {
+  command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep "Status: active" >/dev/null
+}
+
+open_fw() { # e.g. 5300/udp
+  if ufw_active; then
+    if ufw allow "$1" >/dev/null 2>&1; then
+      ok "ufw: allowed $1"
+    else
+      warn "ufw: could not allow $1"
+    fi
+  fi
 }
 
 # ---------- validation ----------
@@ -104,11 +120,12 @@ valid_upstream() {
   [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
 }
 
+# Errors inside $(...) must go to stderr, otherwise they get captured as the value.
 read_username() {
   local u
   read -r -p "  $(printf "${C_CYAN}›${C_RESET}") $1" u
   if ! valid_user "$u"; then
-    err "Invalid username. Use lowercase letters, digits, _ or -; start with a letter or _; max 32 chars."
+    err "Invalid username. Use lowercase letters, digits, _ or -; start with a letter or _; max 32 chars." >&2
     return 1
   fi
   printf '%s' "$u"
@@ -123,7 +140,7 @@ read_uint() { # prompt default
       printf '%s' "$v"
       return 0
     fi
-    err "Please enter a whole number (0 or more)."
+    err "Please enter a whole number (0 or more)." >&2
   done
 }
 
@@ -171,32 +188,35 @@ set_max_connections() { # user max
   chmod 644 "$LIMITS_CONF"
 }
 
-# ---------- user table (shared by list + delete) ----------
-print_user_table() {
-  if [ ! -s "$USER_DB" ]; then
-    info "No users found."
-    return 1
+# ---------- sshd: make sure password login works ----------
+reload_sshd() {
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+}
+
+ensure_sshd_auth() {
+  local eff
+  if [ ! -f "$SSHD_DROPIN" ]; then
+    cat > "$SSHD_DROPIN" <<'EOF'
+# Managed by Turbo Tunnel MM
+PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+AllowTcpForwarding yes
+EOF
+    if ! sshd -t 2>/dev/null; then
+      rm -f "$SSHD_DROPIN"
+      err "sshd config test failed. Password login not changed."
+      return 1
+    fi
+    reload_sshd
   fi
 
-  printf "  ${C_GRAY}%-4s %-16s %-12s %-8s %-8s %-10s %s${C_RESET}\n" \
-    "NO" "USER" "EXPIRY" "GB" "MAXCONN" "SESSIONS" "STATUS"
-  thin
-
-  local n=0 u exp gb conn status sess color
-  while IFS=: read -r u exp gb conn; do
-    [ -z "$u" ] && continue
-    n=$((n+1))
-    status="OK";      color="$C_GREEN"
-    if ! id "$u" &>/dev/null; then
-      status="MISSING"; color="$C_RED"
-    elif passwd -S "$u" 2>/dev/null | awk '{print $2}' | grep -q '^L'; then
-      status="LOCKED";  color="$C_YELLOW"
-    fi
-    sess=$(who 2>/dev/null | awk -v u="$u" '$1==u {n++} END {print n+0}')
-    printf "  %-4s %-16s %-12s %-8s %-8s %-10s ${color}%s${C_RESET}\n" \
-      "$n" "$u" "${exp:-N/A}" "${gb:-0}" "${conn:-0}" "$sess" "$status"
-  done < "$USER_DB"
-  return 0
+  eff=$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication" {print $2}')
+  if [ "$eff" = "yes" ]; then
+    ok "sshd password login: enabled"
+    return 0
+  fi
+  warn "sshd password login is '${eff:-unknown}'. Check /etc/ssh/sshd_config.d/ for a conflicting setting."
+  return 1
 }
 
 # ---------- header ----------
@@ -211,11 +231,11 @@ show_header() {
   user_count=$(grep -c . "$USER_DB" 2>/dev/null)
 
   if systemctl is-active --quiet dnstt 2>/dev/null; then
-    dns_status="ACTIVE";            dns_color="$C_GREEN"
+    dns_status="ACTIVE";  dns_color="$C_GREEN"
   elif [ -f "$DNSTT_BIN" ] || [ -f "$DNSTT_SVC" ]; then
-    dns_status="STOPPED";           dns_color="$C_YELLOW"
+    dns_status="STOPPED"; dns_color="$C_YELLOW"
   else
-    dns_status="OFF";               dns_color="$C_GRAY"
+    dns_status="OFF";     dns_color="$C_GRAY"
   fi
 
   brand_banner
@@ -237,6 +257,34 @@ show_header() {
   line
 }
 
+# ---------- user table ----------
+print_user_table() {
+  if [ ! -s "$USER_DB" ]; then
+    info "No users found."
+    return 1
+  fi
+
+  printf "  ${C_GRAY}%-4s %-16s %-12s %-8s %-8s %-10s %s${C_RESET}\n" \
+    "NO" "USER" "EXPIRY" "GB" "MAXCONN" "SESSIONS" "STATUS"
+  thin
+
+  local n=0 u exp gb conn status sess color
+  while IFS=: read -r u exp gb conn; do
+    [ -z "$u" ] && continue
+    n=$((n+1))
+    status="OK";  color="$C_GREEN"
+    if ! id "$u" &>/dev/null; then
+      status="MISSING"; color="$C_RED"
+    elif passwd -S "$u" 2>/dev/null | awk '{print $2}' | grep '^L' >/dev/null; then
+      status="LOCKED";  color="$C_YELLOW"
+    fi
+    sess=$(who 2>/dev/null | awk -v u="$u" '$1==u {n++} END {print n+0}')
+    printf "  %-4s %-16s %-12s %-8s %-8s %-10s ${color}%s${C_RESET}\n" \
+      "$n" "$u" "${exp:-N/A}" "${gb:-0}" "${conn:-0}" "$sess" "$status"
+  done < "$USER_DB"
+  return 0
+}
+
 # ---------- SSH user management ----------
 create_ssh_user() {
   local u p p2 days gb conn exp
@@ -248,7 +296,6 @@ create_ssh_user() {
     return
   fi
 
-  # Password is shown while typing (not hidden)
   read -r -p "  $(printf "${C_CYAN}›${C_RESET}") Password: " p
   [ -z "$p" ] && { err "Password is required."; return; }
   read -r -p "  $(printf "${C_CYAN}›${C_RESET}") Confirm password: " p2
@@ -256,7 +303,7 @@ create_ssh_user() {
 
   days=$(read_uint "Expiry days (0 = unlimited)" 30)
   gb=$(read_uint "Data limit GB (0 = unlimited, NOT enforced)" 0)
-  conn=$(read_uint "Max connections (0 = unlimited)" 1)
+  conn=$(read_uint "Max connections (0 = unlimited)" "$DEFAULT_MAX_CONN")
 
   if ! id "$u" &>/dev/null; then
     useradd -m -s /usr/sbin/nologin "$u" || { err "useradd failed."; return; }
@@ -275,6 +322,7 @@ create_ssh_user() {
 
   set_max_connections "$u" "$conn"
   save_meta "$u" "$exp" "$gb" "$conn"
+  ensure_sshd_auth
 
   echo ""
   ok "SSH account created / updated"
@@ -290,7 +338,6 @@ delete_ssh_user() {
   local u c
   title "Delete SSH User"
 
-  # Show existing SSH accounts first
   if ! print_user_table; then
     return
   fi
@@ -323,7 +370,7 @@ delete_ssh_user() {
 }
 
 renew_ssh_user() {
-  local u days gb conn exp cur_gb=0 cur_conn=1
+  local u days gb conn exp cur_gb=0 cur_conn="$DEFAULT_MAX_CONN"
   title "Renew SSH User"
 
   u=$(read_username "Renew username: ") || return
@@ -338,7 +385,7 @@ renew_ssh_user() {
 
   if get_meta "$u"; then
     cur_gb="${META_GB:-0}"
-    cur_conn="${META_CONN:-1}"
+    cur_conn="${META_CONN:-$DEFAULT_MAX_CONN}"
   fi
 
   days=$(read_uint "Add days" 30)
@@ -409,13 +456,9 @@ list_users() {
   fi
 }
 
-# ---------- brand message (SSH login banner) ----------
+# ---------- server message (SSH banner) ----------
 banner_active() {
   grep -qE "^[[:space:]]*Banner[[:space:]]+${MSG_FILE}[[:space:]]*$" "$SSHD_CONF" 2>/dev/null
-}
-
-reload_sshd() {
-  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
 }
 
 apply_banner() { # on | off
@@ -541,6 +584,18 @@ check_status() {
     warn "UDP 53 → 5300  ${C_YELLOW}not set${C_RESET}"
   fi
 
+  local pa
+  pa=$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication" {print $2}')
+  if [ "$pa" = "yes" ]; then
+    ok "SSH password login  ${C_GREEN}enabled${C_RESET}"
+  else
+    err "SSH password login  ${C_RED}${pa:-unknown}${C_RESET}  ${C_GRAY}(menu 1 or re-run ensure)${C_RESET}"
+  fi
+
+  if ufw_active; then
+    info "ufw is active. Required: 22/tcp, 53/udp, 5300/udp"
+  fi
+
   echo ""
   printf "  ${C_GRAY}Listening ports (22, 53, 5300)${C_RESET}\n"
   thin
@@ -551,7 +606,7 @@ setup_udp53() {
   title "Setup UDP 53 → 5300"
 
   if ! systemctl is-active --quiet dnstt; then
-    warn "DNSTT is not running. Set it up first (menu 9)."
+    warn "DNSTT is not running. Set it up first (menu 9 → 1)."
     return
   fi
 
@@ -563,19 +618,15 @@ setup_udp53() {
 
   if redirect_exists; then
     info "Rule already exists."
-    return
-  fi
-
-  if ! iptables -t nat -A PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300; then
+  elif ! iptables -t nat -A PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300; then
     err "Could not add iptables rule."
     return
+  else
+    ok "Added UDP 53 → 5300 rule."
   fi
-  ok "Added UDP 53 → 5300 rule."
-  persist_iptables
 
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    info "ufw is active. Allow the port with: ufw allow 5300/udp"
-  fi
+  open_fw 53/udp
+  persist_iptables
 }
 
 # ---------- DNSTT ----------
@@ -589,7 +640,7 @@ install_dns_ns() {
 
   title "Setup / Update DNS Name Server (DNSTT)"
 
-  read -r -p "  $(printf "${C_CYAN}›${C_RESET}") NS domain (e.g. ns.example.com): " ns_dom
+  read -r -p "  $(printf "${C_CYAN}›${C_RESET}") NS domain (e.g. dnstt.example.com): " ns_dom
   valid_domain "$ns_dom" || { err "Invalid domain name."; return; }
 
   read -r -p "  $(printf "${C_CYAN}›${C_RESET}") Upstream target ${C_GRAY}[127.0.0.1:22]${C_RESET}: " upstream
@@ -618,7 +669,7 @@ install_dns_ns() {
     info "Downloading DNSTT binary..."
     tmp=$(mktemp)
     if ! curl -fsSL --retry 2 "$bin_url" -o "$tmp"; then
-      err "Download failed (DNS or network issue). Check menu 9 → 4, or place the binary manually at $DNSTT_BIN."
+      err "Download failed (DNS or network issue). Place the binary manually at $DNSTT_BIN, then retry."
       rm -f "$tmp"
       return
     fi
@@ -644,7 +695,6 @@ install_dns_ns() {
     rm -f "$tmp"
   fi
 
-  # Keep existing keys so current clients keep working
   if [ ! -s "$DNSTT_KEY" ] || [ ! -s "$DNSTT_PUB" ]; then
     if ! "$DNSTT_BIN" -gen-key -privkey-file "$DNSTT_KEY" -pubkey-file "$DNSTT_PUB" >/dev/null; then
       err "Key generation failed."
@@ -672,6 +722,13 @@ EOF
 
   printf 'NS_DOMAIN="%s"\nUPSTREAM="%s"\n' "$ns_dom" "$upstream" > "$DNS_CONF"
   chmod 644 "$DNS_CONF"
+
+  # Firewall: SSH, DNS (53 redirect) and DNSTT listener
+  open_fw 22/tcp
+  open_fw 53/udp
+  open_fw 5300/udp
+
+  ensure_sshd_auth
 
   systemctl daemon-reload
   systemctl enable dnstt >/dev/null 2>&1
@@ -741,7 +798,6 @@ check_ns_connection() {
     return
   fi
 
-  # 1. Service state
   total=$((total+1))
   if systemctl is-active --quiet dnstt; then
     ok "DNSTT service          ${C_GREEN}running${C_RESET}"
@@ -750,20 +806,18 @@ check_ns_connection() {
     err "DNSTT service          ${C_RED}not running${C_RESET}  ${C_GRAY}(journalctl -u dnstt -n 50)${C_RESET}"
   fi
 
-  # 2. UDP 5300 listening
   total=$((total+1))
-  if ss -uln 2>/dev/null | awk 'NR>1 {print $4}' | grep -qE ':5300$'; then
+  if ss -uln 2>/dev/null | awk 'NR>1 {print $4}' | grep -E ':5300$' >/dev/null; then
     ok "UDP :5300 listening    ${C_GREEN}yes${C_RESET}"
     pass=$((pass+1))
   else
     err "UDP :5300 listening    ${C_RED}no${C_RESET}"
   fi
 
-  # 3. Local DNS response from dnstt
   total=$((total+1))
   if ensure_dig; then
     out=$(dig +time=3 +tries=1 @127.0.0.1 -p 5300 "probe.$ns" TXT 2>/dev/null)
-    if echo "$out" | grep -q "status:"; then
+    if echo "$out" | grep "status:" >/dev/null; then
       ok "DNSTT answers queries  ${C_GREEN}yes${C_RESET}"
       pass=$((pass+1))
     else
@@ -773,7 +827,6 @@ check_ns_connection() {
     warn "dig not available, skipped DNS query test."
   fi
 
-  # 4. Upstream reachable
   total=$((total+1))
   if [ -n "$up" ]; then
     uhost="${up%:*}"
@@ -788,7 +841,14 @@ check_ns_connection() {
     warn "Upstream not configured."
   fi
 
-  # 5. UDP 53 redirect
+  total=$((total+1))
+  if systemctl is-active --quiet ssh || systemctl is-active --quiet sshd; then
+    ok "sshd service          ${C_GREEN}running${C_RESET}"
+    pass=$((pass+1))
+  else
+    err "sshd service          ${C_RED}not running${C_RESET}"
+  fi
+
   total=$((total+1))
   if redirect_exists; then
     ok "UDP 53 → 5300 rule     ${C_GREEN}set${C_RESET}"
@@ -797,21 +857,23 @@ check_ns_connection() {
     warn "UDP 53 → 5300 rule     ${C_YELLOW}not set${C_RESET}  ${C_GRAY}(menu 8 if you need port 53)${C_RESET}"
   fi
 
-  # 6. Public delegation (informational)
   if command -v dig >/dev/null 2>&1; then
     pub_ns=$(dig +short +time=3 +tries=1 NS "$ns" @1.1.1.1 2>/dev/null | head -n1)
     if [ -n "$pub_ns" ]; then
       ok "Public NS record       ${C_GREEN}${pub_ns}${C_RESET}"
     else
-      warn "Public NS record       not visible yet  ${C_GRAY}(check the NS/A records at your DNS provider; may take time to propagate)${C_RESET}"
+      warn "Public NS record       not visible yet  ${C_GRAY}(check NS record at DNS provider)${C_RESET}"
     fi
   fi
 
-  # 7. ufw hint
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    if ! ufw status 2>/dev/null | grep -qE '5300/udp'; then
-      warn "ufw is active and 5300/udp is not allowed. Run: ufw allow 5300/udp"
-    fi
+  if ufw_active; then
+    for p in 22/tcp 53/udp 5300/udp; do
+      if ufw status 2>/dev/null | grep -E "${p%/*}/${p#*/}" >/dev/null; then
+        ok "ufw allows $p"
+      else
+        warn "ufw does NOT allow $p  ${C_GRAY}(menu 9 → 1 re-run or: ufw allow $p)${C_RESET}"
+      fi
+    done
   fi
 
   echo ""
@@ -867,6 +929,7 @@ protocol_manager() {
 # ---------- main ----------
 require_root
 ensure_files
+ensure_sshd_auth >/dev/null 2>&1 || true
 
 while true; do
   show_header
@@ -884,7 +947,7 @@ while true; do
     9) protocol_manager ;;
     [mM]) set_brand_message ;;
     0) echo "  ${C_GRAY}Goodbye 👋${C_RESET}"; exit 0 ;;
-    *) err "Invalid option." ; sleep 1; continue ;;
+    *) err "Invalid option."; sleep 1; continue ;;
   esac
   pause
 done
